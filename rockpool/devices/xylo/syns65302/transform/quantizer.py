@@ -67,6 +67,10 @@ class AudioQuantizer(Module):
             """
             return int(self.scale * __data * (2 ** (self.num_bits - 1)))
 
-        out = np.vectorize(__forward)(input_data)
+        # otypes is required: np.vectorize infers the output dtype from the first
+        # element, and a Python int maps to the platform default C long -- int64 on
+        # Linux but int32 on Windows, which DigitalFilterbank's type_check rejects.
+        # The values are identical either way; only the container width differs.
+        out = np.vectorize(__forward, otypes=[np.int64])(input_data)
 
         return out, {}, {}
