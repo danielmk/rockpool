@@ -95,9 +95,35 @@ class SynNetQAT(TorchModule):
             **kwargs,
         )
 
-        self.qat_alpha = 0
-        self.qat_enabled = False
-        self.qat_quantize_decay = False  # if True, also fake-quantize the dash (bitshift) decays
+        # The quantization-aware-training state lives in buffers, not plain
+        # attributes, so that it is part of state_dict() and comes back with
+        # load_state_dict(). As plain attributes it was silently dropped: a
+        # network rebuilt from its constructor and loaded from a checkpoint
+        # came back with QAT switched off and evaluated its floating-point
+        # weights instead of the int8 grid they were trained onto. That runs
+        # without error and gives plausible, wrong numbers.
+        #
+        # The properties below keep the old interface -- callers still assign
+        # plain floats and bools -- because a buffer refuses a non-tensor
+        # assignment, and the training loop sets qat_alpha every epoch.
+        # forward() pushes these values to the linear and neuron modules on
+        # each call, so only this top level needs to persist anything.
+        #
+        # They are registered with torch directly, bypassing
+        # TorchModule.register_buffer. That override turns every persistent
+        # buffer into a Rockpool State, and reset_state() returns every State
+        # to its initial value -- so through the override, each reset_state()
+        # call would quietly switch QAT back off, which every evaluation
+        # makes. Registered this way torch keeps them in state_dict and moves
+        # them with .to(), and Rockpool's state registry never sees them.
+        for name, value in (("_qat_alpha", torch.tensor(0.0)),
+                            ("_qat_enabled", torch.tensor(False)),
+                            ("_qat_quantize_decay", torch.tensor(False))):
+            torch.nn.Module.register_buffer(self, name, value, persistent=True)
+
+        # Set by load_state_dict: False when the checkpoint predates these
+        # buffers and the QAT state above was left at its defaults.
+        self.qat_state_restored = True
 
         if len(size_hidden_layers) != len(time_constants_per_layer):
             raise ValueError(
@@ -270,6 +296,64 @@ class SynNetQAT(TorchModule):
 
         self._record_dict: dict = {}
         """ dict: The internal set of recorded state traces, if requested """
+
+    # -- quantization-aware training state, persisted through state_dict -----
+
+    @property
+    def qat_alpha(self) -> float:
+        """Blend between float (0.0) and fake-quantized (1.0) weights."""
+        return float(self._qat_alpha)
+
+    @qat_alpha.setter
+    def qat_alpha(self, value):
+        self._qat_alpha.fill_(float(value))
+
+    @property
+    def qat_enabled(self) -> bool:
+        """Whether the forward pass fake-quantizes at all."""
+        return bool(self._qat_enabled)
+
+    @qat_enabled.setter
+    def qat_enabled(self, value):
+        self._qat_enabled.fill_(bool(value))
+
+    @property
+    def qat_quantize_decay(self) -> bool:
+        """Whether the dash (bitshift) decays are fake-quantized as well."""
+        return bool(self._qat_quantize_decay)
+
+    @qat_quantize_decay.setter
+    def qat_quantize_decay(self, value):
+        self._qat_quantize_decay.fill_(bool(value))
+
+    def qat_state(self) -> dict:
+        """The QAT settings as plain values, for logging and checkpoints."""
+        return {
+            "qat_enabled": self.qat_enabled,
+            "qat_quantize_decay": self.qat_quantize_decay,
+            "qat_alpha": self.qat_alpha,
+        }
+
+    _QAT_BUFFERS = ("_qat_alpha", "_qat_enabled", "_qat_quantize_decay")
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        # Checkpoints written before the QAT state became buffers do not carry
+        # it, and a strict load_state_dict() would refuse them outright --
+        # which is how every script in the projects using this loads a
+        # checkpoint. Fill the gap with this network's current values, which
+        # for a freshly built one is QAT off: exactly how such a checkpoint
+        # always loaded. Whether that happened is recorded, so a careful
+        # loader can supply the real values from the training config instead.
+        # torch hands this method its own copy of the state dict, so adding
+        # keys here does not touch the caller's.
+        absent = [n for n in self._QAT_BUFFERS if prefix + n not in state_dict]
+        for n in absent:
+            state_dict[prefix + n] = getattr(self, n).detach().clone()
+        self.qat_state_restored = not absent
+
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
 
     def as_graph(self):
         # - Return the graph from the ``Sequential`` network
