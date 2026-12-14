@@ -736,6 +736,13 @@ class LIFTorchQAT(LIFTorch):
         self.qat_scale = None
         self.qat_quantize_decay = False  # if True, also fake-quantize the dash (bitshift) decays
 
+        # Chip arithmetic (see _forward_chip). qat_chip_dynamics runs the
+        # neuron in the integer units of the deployed chip; qat_delay_output
+        # hands the layer's spikes on one time step late, as the chip does for
+        # every hidden->hidden and hidden->readout connection.
+        self.qat_chip_dynamics = False
+        self.qat_delay_output = False
+
 
     def forward(self, input_data: torch.Tensor) -> torch.Tensor:
         """
@@ -748,6 +755,8 @@ class LIFTorchQAT(LIFTorch):
         Returns:
             torch.Tensor: Out of spikes with the shape (batch, time_steps, Nout)
         """
+        if self.qat_chip_dynamics and self.qat_enabled and self.qat_scale is not None:
+            return self._forward_chip(input_data)
 
         # --- extract threshold tensor
         th = self.threshold
@@ -876,3 +885,116 @@ class LIFTorchQAT(LIFTorch):
         # - Return output
         return self._record_dict["spikes"]
 
+
+    def _forward_chip(self, input_data: torch.Tensor) -> torch.Tensor:
+        """
+        The forward pass in the arithmetic of the deployed Xylo chip.
+
+        The floating-point update in ``forward`` multiplies each state by its
+        decay. The chip keeps synaptic currents and membranes as integers and
+        decays them by subtracting a bit-shifted copy, ``x -= x >> dash``. The
+        shift is arithmetic (it rounds toward minus infinity), and a nonzero
+        value always moves at least one unit toward zero. Rounding down makes a
+        positive value decay a little less and a negative one a little more,
+        and over the long time constants that adds up: the floating-point
+        network and the chip running the same quantized weights part ways
+        (readout r ~0.85 on a field recording, twice the time above
+        threshold). This rule reproduces XyloSim's synaptic current and
+        membrane at every step for every hidden neuron.
+
+        Here the states are held in the chip's integer units -- the network's
+        units times ``qat_scale`` -- and updated exactly as the chip updates
+        them: add the input, decay the current, decay the membrane and add the
+        current, emit ``floor(v / threshold)`` spikes (at most
+        ``max_spikes_per_dt``), subtract them. The exact integer values are
+        used in the forward pass and the gradients come from the smooth
+        floating-point update (straight-through), as QAT already does for the
+        weights. States are stored and recorded in the network's units, so
+        nothing outside this method sees the integer units.
+
+        It needs the QAT scale and the quantized weights (``qat_alpha`` 1):
+        the input drive is rounded to integers, which is exact only on the
+        int8 grid. Decays use the dash (bitshift) values the chip will get,
+        whatever ``qat_quantize_decay`` says. The chip's 16-bit saturation of
+        the states is not modelled.
+
+        With ``qat_delay_output`` the layer hands its spikes on one step late,
+        the delay every hidden->hidden and hidden->readout connection has on
+        the chip; the first step of a call gets the last spikes of the
+        previous call, which the ``spikes`` state carries.
+        """
+        scale = float(self.qat_scale)
+
+        def int_decay(x, dash):
+            # x - (x >> dash) on integer-valued floats; at least one step to 0
+            y = x - torch.floor(x / 2.0**dash)
+            stuck = (y == x) & (x != 0)
+            return torch.where(stuck, x - torch.sign(x), y)
+
+        def ste(exact, smooth):
+            return smooth + (exact - smooth).detach()
+
+        th = self.threshold
+        th_val = th.value if hasattr(th, "value") else th
+        th_int = torch.round(torch.as_tensor(th_val).detach() * scale)
+        th_real = th_int / scale
+
+        alpha_c = torch.clamp(self.alpha.detach(), max=1.0 - 1e-6)
+        beta_c = torch.clamp(self.beta.detach(), max=1.0 - 1e-6)
+        dash_mem = torch.round(decay_to_bitshift(alpha_c)[0]).clamp(min=0)
+        dash_syn = torch.round(decay_to_bitshift(beta_c)[0]).clamp(min=0)
+        alpha_q = bitshift_to_decay(dash_mem)[0]
+        beta_q = bitshift_to_decay(dash_syn)[0]
+
+        input_data, (vmem, spikes, isyn) = self._auto_batch(
+            input_data,
+            (self.vmem, self.spikes, self.isyn),
+            (
+                (self.size_out,),
+                (self.size_out,),
+                (self.size_out, self.n_synapses),
+            ),
+        )
+        n_batches, n_timesteps, _ = input_data.shape
+        dev = input_data.device
+        th_int, th_real = th_int.to(dev), th_real.to(dev)
+        dash_mem, dash_syn = dash_mem.to(dev), dash_syn.to(dev)
+        alpha_q, beta_q = alpha_q.to(dev), beta_q.to(dev)
+
+        drive = input_data.reshape(n_batches, n_timesteps, self.size_out, self.n_synapses) * scale
+        drive = ste(torch.round(drive), drive)
+        spikes_before = spikes
+        v = torch.round(vmem * scale)
+        i = torch.round(isyn * scale)
+
+        if self._record:
+            self._record_dict["vmem"] = torch.zeros(n_batches, n_timesteps, self.size_out, device=dev)
+            self._record_dict["isyn"] = torch.zeros(
+                n_batches, n_timesteps, self.size_out, self.n_synapses, device=dev)
+        out = torch.zeros(n_batches, n_timesteps, self.size_out, device=dev)
+
+        for t in range(n_timesteps):
+            i = i + drive[:, t]
+            i = ste(int_decay(i, dash_syn), i * beta_q)
+            v = ste(int_decay(v, dash_mem), v * alpha_q) + i.sum(2)
+
+            surrogate = self.spike_generation_fn(
+                v / scale, th_real, self.learning_window, self.max_spikes_per_dt)
+            exact = torch.clamp(torch.floor(torch.clamp(v, min=0) / th_int),
+                                max=float(self.max_spikes_per_dt))
+            spikes = ste(exact, surrogate)
+            v = v - spikes * th_int
+
+            if self._record:
+                self._record_dict["vmem"][:, t] = v / scale
+                self._record_dict["isyn"][:, t] = i / scale
+            out[:, t] = spikes
+
+        self._record_dict["spikes"] = out
+        self.vmem = (v[0] / scale).detach()
+        self.isyn = (i[0] / scale).detach()
+        self.spikes = spikes[0].detach()
+
+        if self.qat_delay_output:
+            out = torch.cat([spikes_before[:, None], out[:, :-1]], dim=1)
+        return out

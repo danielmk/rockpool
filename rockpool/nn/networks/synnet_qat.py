@@ -118,7 +118,8 @@ class SynNetQAT(TorchModule):
         # them with .to(), and Rockpool's state registry never sees them.
         for name, value in (("_qat_alpha", torch.tensor(0.0)),
                             ("_qat_enabled", torch.tensor(False)),
-                            ("_qat_quantize_decay", torch.tensor(False))):
+                            ("_qat_quantize_decay", torch.tensor(False)),
+                            ("_qat_chip_dynamics", torch.tensor(False))):
             torch.nn.Module.register_buffer(self, name, value, persistent=True)
 
         # Set by load_state_dict: False when the checkpoint predates these
@@ -326,15 +327,29 @@ class SynNetQAT(TorchModule):
     def qat_quantize_decay(self, value):
         self._qat_quantize_decay.fill_(bool(value))
 
+    @property
+    def qat_chip_dynamics(self) -> bool:
+        """Whether the neurons run in the deployed chip's integer arithmetic,
+        with the chip's one-step delay on hidden->hidden and hidden->readout
+        spikes. See ``LIFTorchQAT._forward_chip``. Takes effect only with QAT
+        enabled; meant for ``qat_alpha`` 1, when the weights are on the int8
+        grid."""
+        return bool(self._qat_chip_dynamics)
+
+    @qat_chip_dynamics.setter
+    def qat_chip_dynamics(self, value):
+        self._qat_chip_dynamics.fill_(bool(value))
+
     def qat_state(self) -> dict:
         """The QAT settings as plain values, for logging and checkpoints."""
         return {
             "qat_enabled": self.qat_enabled,
             "qat_quantize_decay": self.qat_quantize_decay,
             "qat_alpha": self.qat_alpha,
+            "qat_chip_dynamics": self.qat_chip_dynamics,
         }
 
-    _QAT_BUFFERS = ("_qat_alpha", "_qat_enabled", "_qat_quantize_decay")
+    _QAT_BUFFERS = ("_qat_alpha", "_qat_enabled", "_qat_quantize_decay", "_qat_chip_dynamics")
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
                               missing_keys, unexpected_keys, error_msgs):
@@ -395,6 +410,11 @@ class SynNetQAT(TorchModule):
             module.qat_enabled = self.qat_enabled
             module.qat_alpha = self.qat_alpha
             module.qat_quantize_decay = self.qat_quantize_decay
+            if hasattr(module, "qat_chip_dynamics"):
+                # every layer but the readout hands its spikes on a step late
+                module.qat_chip_dynamics = self.qat_chip_dynamics
+                module.qat_delay_output = (self.qat_chip_dynamics
+                                           and i < len(neuron_modules) - 1)
 
             if i == len(neuron_modules) - 1:
                 module.qat_scale = self.output_scale
